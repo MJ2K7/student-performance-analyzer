@@ -1,71 +1,109 @@
-import streamlit as st
+"""Desktop student performance analyzer."""
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
 import pandas as pd
-import numpy as np
-from sklearn.linear_model import Ridge
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_absolute_error
+import matplotlib.pyplot as plt
 
-st.set_page_config(page_title="Student Performance Analyzer", page_icon="📊", layout="wide")
-st.title("Student Performance Analyzer")
-st.caption("Academic analytics • Grade insights • Exploratory prediction")
-rng = np.random.default_rng(42)
-demo = pd.DataFrame({"Student": [f"Student {i+1}" for i in range(60)], "Attendance": rng.integers(55, 101, 60), "StudyHours": rng.integers(1, 9, 60)})
-for subject in ["Mathematics", "Physics", "Programming"]:
-    demo[subject] = np.clip(20 + demo.Attendance * .45 + demo.StudyHours * 4 + rng.normal(0, 10, 60), 0, 100).round(1)
-upload = st.sidebar.file_uploader("Upload CSV", type="csv")
-try:
-    df = pd.read_csv(upload) if upload else demo
-except Exception:
-    st.error("Could not read the CSV.")
-    st.stop()
-if not upload:
-    st.info("Showing synthetic demonstration data. Upload an anonymized CSV to analyze your own dataset.")
-numeric = df.select_dtypes(include="number").columns.tolist()
-subjects = st.sidebar.multiselect("Subject marks (0–100)", numeric, default=[c for c in numeric if c not in ["Attendance", "StudyHours"]])
-if not subjects or df.empty:
-    st.warning("Select subject columns and provide at least one row.")
-    st.stop()
-marks = df[subjects].replace([np.inf, -np.inf], np.nan)
-if marks.isna().any().any() or ((marks < 0) | (marks > 100)).any().any():
-    st.error("Subject marks must be complete numeric values between 0 and 100.")
-    st.stop()
-df = df.copy()
-df["Average"] = marks.mean(axis=1).round(2)
-df["Rank"] = df["Average"].rank(method="min", ascending=False).astype(int)
-st.sidebar.header("Illustrative grade points")
-st.sidebar.caption("Not an official university grading scheme.")
-credits = {s: st.sidebar.number_input(f"{s} credits", 1, 10, 3, key=s) for s in subjects}
-points = marks.apply(lambda c: np.select([c>=90,c>=80,c>=70,c>=60,c>=50,c>=40],[10,9,8,7,6,5],default=0))
-df["Estimated SGPA"] = (sum(points[s]*credits[s] for s in subjects)/sum(credits.values())).round(2)
-a,b,c,d = st.columns(4)
-a.metric("Students", len(df))
-b.metric("Mean score", f"{df.Average.mean():.1f}%")
-c.metric("Highest average", f"{df.Average.max():.1f}%")
-d.metric("All subjects passed", f"{(marks.ge(40).all(axis=1).mean()*100):.1f}%")
-overview, records, model = st.tabs(["Overview", "Results", "Prediction"])
-with overview:
-    st.subheader("Subject averages")
-    st.bar_chart(marks.mean())
-    st.subheader("Score distribution")
-    st.bar_chart(pd.cut(df.Average, bins=[-1,40,60,80,100], labels=["0–40","41–60","61–80","81–100"]).value_counts().sort_index())
-    st.write("Subject with lowest average:", marks.mean().idxmin())
-with records:
-    st.dataframe(df.sort_values("Rank"), use_container_width=True)
-    st.download_button("Export results", df.to_csv(index=False), "results.csv", "text/csv")
-with model:
-    st.caption("Exploratory estimates only; not for admissions, grading or disciplinary decisions.")
-    features = st.multiselect("Predictor columns (exclude marks and identifiers)", [x for x in numeric if x not in subjects], default=[x for x in ["Attendance","StudyHours"] if x in numeric and x not in subjects])
-    if features:
-        clean = df[features+["Average"]].replace([np.inf,-np.inf],np.nan).dropna()
-        if len(clean) >= 20:
-            X = clean[features]
-            y = clean.Average
-            Xtr,Xte,ytr,yte = train_test_split(X,y,test_size=.25,random_state=42)
-            reg = Ridge().fit(Xtr,ytr)
-            st.metric("Held-out mean absolute error", f"{mean_absolute_error(yte, np.clip(reg.predict(Xte),0,100)):.2f} points")
-            vals = {f: st.number_input(f, float(X[f].min()), float(X[f].max()), float(X[f].median())) for f in features}
-            st.metric("Estimated average", f"{np.clip(reg.predict(pd.DataFrame([vals]))[0],0,100):.1f}%")
-        else:
-            st.warning("At least 20 complete records are needed.")
-    else:
-        st.info("Select relevant predictor columns.")
+class Analyzer:
+    def __init__(self, root):
+        self.root = root
+        root.title("Student Performance Analyzer")
+        root.geometry("1000x650")
+        self.data = None
+        self.subjects = []
+        ttk.Label(root, text="Student Performance Analyzer", font=("Arial", 24, "bold")).pack(pady=18)
+        bar = ttk.Frame(root)
+        bar.pack(pady=10)
+        for label, action in [("Open CSV", self.load), ("Analyze", self.analyze), ("Charts", self.chart), ("Export", self.export)]:
+            ttk.Button(bar, text=label, command=action).pack(side="left", padx=8)
+        ttk.Label(root, text="Select subject columns below (marks from 0 to 100)").pack()
+        self.selection = tk.Listbox(root, selectmode="multiple", height=6, exportselection=False)
+        self.selection.pack(fill="x", padx=24)
+        self.status = ttk.Label(root, text="Open an anonymized student CSV to begin.")
+        self.status.pack(pady=12)
+        frame = ttk.Frame(root)
+        frame.pack(fill="both", expand=True, padx=24, pady=12)
+        self.table = ttk.Treeview(frame, show="headings")
+        scroll = ttk.Scrollbar(frame, orient="horizontal", command=self.table.xview)
+        scroll.pack(side="bottom", fill="x")
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=self.table.yview)
+        vertical.pack(side="right", fill="y")
+        self.table.configure(xscrollcommand=scroll.set, yscrollcommand=vertical.set)
+        self.table.pack(fill="both", expand=True)
+        self.results = None
+
+    def load(self):
+        path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv")])
+        if not path:
+            return
+        try:
+            data = pd.read_csv(path)
+            if data.empty:
+                raise ValueError("CSV contains no student records.")
+            self.data = data
+            self.results = None
+            self.selection.delete(0, tk.END)
+            for column in data.select_dtypes(include="number").columns:
+                self.selection.insert(tk.END, column)
+            self.show(data)
+            self.status.config(text=f"Loaded {len(data)} records. Select subject columns.")
+        except Exception as error:
+            messagebox.showerror("Import error", str(error))
+
+    def show(self, data):
+        self.table.delete(*self.table.get_children())
+        self.table["columns"] = list(data.columns)
+        for column in data.columns:
+            self.table.heading(column, text=column)
+            self.table.column(column, width=130)
+        for row in data.itertuples(index=False, name=None):
+            self.table.insert("", "end", values=row)
+
+    def analyze(self):
+        if self.data is None:
+            return
+        subjects = [self.selection.get(i) for i in self.selection.curselection()]
+        if not subjects:
+            messagebox.showwarning("Subjects", "Select at least one subject.")
+            return
+        marks = self.data[subjects]
+        if marks.isna().any().any() or ((marks < 0) | (marks > 100)).any().any():
+            messagebox.showerror("Invalid marks", "Marks must be complete and between 0 and 100.")
+            return
+        self.subjects = subjects
+        result = self.data.copy()
+        result["Average"] = marks.mean(axis=1).round(2)
+        result["Rank"] = result["Average"].rank(ascending=False, method="min").astype(int)
+        def grade(mark):
+            return next((p for threshold, p in [(90,10),(80,9),(70,8),(60,7),(50,6),(40,5)] if mark >= threshold), 0)
+        result["Estimated SGPA"] = marks.apply(lambda col: col.map(grade)).mean(axis=1).round(2)
+        result["Result"] = marks.ge(40).all(axis=1).map({True:"Pass", False:"Needs improvement"})
+        self.results = result.sort_values("Rank")
+        self.show(self.results)
+        self.status.config(text=f"Students: {len(result)} | Mean: {result['Average'].mean():.2f}% | SGPA: illustrative, equal credits")
+
+    def chart(self):
+        if self.results is None:
+            messagebox.showinfo("Charts", "Analyze the dataset first.")
+            return
+        ax = self.results[self.subjects].mean().plot.bar(title="Subject averages", color="steelblue")
+        ax.set_ylabel("Marks")
+        ax.set_ylim(0, 100)
+        plt.tight_layout()
+        plt.show()
+
+    def export(self):
+        if self.results is None:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files", "*.csv")])
+        if path:
+            try:
+                self.results.to_csv(path, index=False)
+                messagebox.showinfo("Export", "Results saved.")
+            except Exception as error:
+                messagebox.showerror("Export error", str(error))
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    Analyzer(root)
+    root.mainloop()
